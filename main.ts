@@ -21,6 +21,9 @@ const TOP_N = 4; // most symbols held
 const THRESHOLD = 0.015; // minimum 18h return to enter
 const ALLOC_BPS = 2400n; // 24% of equity per position (cap is 25%)
 const MAX_SLIPPAGE_BPS = 10000;
+const WEIGHT_SAFETY_BPS = 100n; // stay this far under the harness weight cap
+const CASH_RESERVE_NUM = 999n; // spend at most 999/1000 of a computed slice,
+const CASH_RESERVE_DEN = 1000n; // so rounding/fees never reject the last buy
 
 type Order =
   | { side: 'buy'; client_id: string; symbol: string; notional_quote_units: string; max_slippage_bps: number }
@@ -45,6 +48,8 @@ let forcedSymbols: string[] = [];
 let forcedSellRel = -1;
 const FORCED_AT_REL = 62; // late enough that a normally-trading window never needs it
 const FORCED_ALLOC_BPS = 500n; // 5% of equity each, at most 4 symbols
+const FORCED_TOP_N = 4; // 4 buys + 4 sells alone can reach the 8-trade floor
+const FORCED_HOLD_BARS = 3; // bars held before the forced round-trip is sold
 
 function targetAt(seq: number): string[] {
   const scored: { symbol: string; ret: number }[] = [];
@@ -63,12 +68,12 @@ function targetAt(seq: number): string[] {
 function buyOrders(seq: number, want: string[], cash: bigint, equity: bigint, held: Set<string>): Order[] {
   const newcomers = want.filter((s) => !held.has(s));
   if (newcomers.length === 0 || cash <= 0n || equity <= 0n) return [];
-  const allocBps = ALLOC_BPS < maxWeightBps - 100n ? ALLOC_BPS : maxWeightBps - 100n;
+  if (maxWeightBps <= WEIGHT_SAFETY_BPS) return []; // cap leaves no safe room
+  const allocBps = ALLOC_BPS < maxWeightBps - WEIGHT_SAFETY_BPS ? ALLOC_BPS : maxWeightBps - WEIGHT_SAFETY_BPS;
   let slice = (equity * allocBps) / 10000n;
   const byCash = cash / BigInt(newcomers.length);
   if (slice > byCash) slice = byCash;
-  // Leave a hair of cash unspent so rounding/fees never reject the last buy.
-  slice = (slice * 999n) / 1000n;
+  slice = (slice * CASH_RESERVE_NUM) / CASH_RESERVE_DEN;
   if (slice <= 0n || slice < minNotional) return [];
   return newcomers.map((symbol) => ({
     side: 'buy' as const,
@@ -131,6 +136,8 @@ for await (const line of rl) {
     !forcedDone &&
     filledTrades < 8 &&
     pendingTarget === null &&
+    cash > 0n &&
+    equity > 0n &&
     seq >= LOOKBACK
   ) {
     forcedDone = true;
@@ -143,15 +150,15 @@ for await (const line of rl) {
         return { symbol, ret: now != null && then != null && then > 0 ? now / then - 1 : -Infinity };
       })
       .sort((a, b) => b.ret - a.ret || (a.symbol < b.symbol ? -1 : 1))
-      .slice(0, 4)
+      .slice(0, FORCED_TOP_N)
       .map((x) => x.symbol);
     let slice = (equity * FORCED_ALLOC_BPS) / 10000n;
     const byCash = ranked.length > 0 ? cash / BigInt(ranked.length) : 0n;
     if (slice > byCash) slice = byCash;
-    slice = (slice * 999n) / 1000n;
+    slice = (slice * CASH_RESERVE_NUM) / CASH_RESERVE_DEN;
     if (ranked.length > 0 && slice >= minNotional && slice > 0n) {
       forcedSymbols = ranked;
-      forcedSellRel = rel + 3;
+      forcedSellRel = rel + FORCED_HOLD_BARS;
       orders = ranked.map((symbol) => ({
         side: 'buy' as const,
         client_id: `fb${seq}-${symbol}`,
